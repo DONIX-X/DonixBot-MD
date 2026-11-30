@@ -346,7 +346,7 @@ async function aiCommand(sock, chatId, message, options = {}) {
             const usePuter = Boolean(
                 options.postPuter ||
                 options.puterAuthToken ||
-                process.env.PUTER_AUTH_TOKEN
+                (!options.apiKey && process.env.PUTER_AUTH_TOKEN)
             );
             answer = usePuter
                 ? await requestPuter(query, options)

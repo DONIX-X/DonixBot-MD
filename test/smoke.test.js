@@ -596,6 +596,81 @@ test('.chatgpt uses Puter.js with gpt-6-luna', async () => {
   assert.equal(sentMessages.at(-1)[2].quoted, message);
 });
 
+test('Puter auth setup writes the token privately and preserves other environment values', async () => {
+  const { savePuterAuthToken, setupPuterAuth } = require('../scripts/setupPuterAuth');
+  const dotenvParse = require('dotenv').parse;
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'donix-puter-auth-test-'));
+  const envPath = path.join(directory, '.env');
+
+  try {
+    await fs.writeFile(envPath, 'OPENAI_API_KEY=existing-value\nPUTER_AUTH_TOKEN=old-token\n');
+    savePuterAuthToken('new-token', envPath);
+    const saved = dotenvParse(await fs.readFile(envPath, 'utf8'));
+    assert.equal(saved.OPENAI_API_KEY, 'existing-value');
+    assert.equal(saved.PUTER_AUTH_TOKEN, 'new-token');
+
+    await assert.rejects(setupPuterAuth({
+      filePath: envPath,
+      getAuthToken: async () => {
+        throw new Error('should not authenticate if a token is already present');
+      }
+    }), /already set/);
+    await assert.rejects(Promise.resolve().then(() => savePuterAuthToken('', envPath)), /empty authentication token/);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('.claude uses Puter.js with claude-sonnet-5-5', async () => {
+  const sentMessages = [];
+  const requests = [];
+  const message = {
+    key: { id: 'puter-claude-message', remoteJid: 'puter-claude-chat' },
+    message: { conversation: '.claude Explain quantum computing simply.' }
+  };
+
+  await aiCommand({
+    sendMessage: async (...args) => sentMessages.push(args)
+  }, 'puter-claude-chat', message, {
+    puterAuthToken: 'test-puter-token',
+    postPuter: async (query, options) => {
+      requests.push({ query, options });
+      return {
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'It uses quantum states to process information.' }]
+        }
+      };
+    }
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].query, 'Explain quantum computing simply.');
+  assert.deepEqual(requests[0].options, { model: 'claude-sonnet-5-5' });
+  assert.equal(sentMessages.at(-1)[1].text, 'It uses quantum states to process information.');
+  assert.equal(sentMessages.at(-1)[2].quoted, message);
+});
+
+test('.claude explains that Puter authentication is required when not configured', async () => {
+  const sentMessages = [];
+  const previousPuterToken = process.env.PUTER_AUTH_TOKEN;
+  delete process.env.PUTER_AUTH_TOKEN;
+
+  try {
+    await aiCommand({
+      sendMessage: async (...args) => sentMessages.push(args)
+    }, 'puter-claude-chat', {
+      key: { id: 'puter-claude-missing-token' },
+      message: { conversation: '.claude hello' }
+    });
+
+    assert.match(sentMessages.at(-1)[1].text, /PUTER_AUTH_TOKEN/);
+  } finally {
+    if (previousPuterToken === undefined) delete process.env.PUTER_AUTH_TOKEN;
+    else process.env.PUTER_AUTH_TOKEN = previousPuterToken;
+  }
+});
+
 test('.gpt alias uses the configured OpenAI provider', async () => {
   const sentMessages = [];
   const requests = [];
@@ -622,7 +697,9 @@ test('.gpt alias uses the configured OpenAI provider', async () => {
 test('.gpt4 reports a missing OpenAI key without making a request', async () => {
   const sentMessages = [];
   const previousOpenAiKey = process.env.OPENAI_API_KEY;
+  const previousPuterToken = process.env.PUTER_AUTH_TOKEN;
   delete process.env.OPENAI_API_KEY;
+  delete process.env.PUTER_AUTH_TOKEN;
 
   try {
     await aiCommand({
@@ -640,6 +717,8 @@ test('.gpt4 reports a missing OpenAI key without making a request', async () => 
   } finally {
     if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = previousOpenAiKey;
+    if (previousPuterToken === undefined) delete process.env.PUTER_AUTH_TOKEN;
+    else process.env.PUTER_AUTH_TOKEN = previousPuterToken;
   }
 });
 

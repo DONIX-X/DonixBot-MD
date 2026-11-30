@@ -90,7 +90,7 @@ After the bot is connected, a user can DM `.pair` and send their own full intern
 
 ### GPT-4 command
 
-Set `PUTER_AUTH_TOKEN` in the bot host's environment to enable the ChatGPT commands through Puter.js. They use `gpt-6-luna` by default; set `PUTER_MODEL` to use another Puter model. In public mode, users can invoke these commands; requests are limited to 4,000 characters and one per sender every 15 seconds.
+Puter's browser SDK example relies on a signed-in Puter user. For this Node.js bot, run `npm run setup:puter` on a machine with a browser and sign in when prompted; it saves the Puter auth token to the ignored `.env` file. Restart the bot after setup. For a hosted bot, set `PUTER_AUTH_TOKEN` in the host's environment instead. ChatGPT commands use `gpt-6-luna` by default; set `PUTER_MODEL` to use another Puter model. In public mode, users can invoke these commands; requests are limited to 4,000 characters and one per sender every 15 seconds.
 
 `OPENAI_API_KEY` remains available as a fallback for `.gpt`, `.gpt4`, `.chatgpt`, `.chatgpt4`, `.gptai`, `.chatgptai`, `.gpt4-o`, and `.wwdgpt`. Set `OPENAI_MODEL` to override the fallback model. Do not commit authentication tokens or API keys.
 
