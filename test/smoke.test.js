@@ -157,6 +157,7 @@ test('command allowlist recognizes bot commands', () => {
   assert.equal(isCommandAllowed('.menu'), true);
   assert.equal(isCommandAllowed('.mnew'), true);
   assert.equal(isCommandAllowed('.ping'), true);
+  assert.equal(isCommandAllowed('.calc'), true);
   assert.equal(isCommandAllowed('.sudo'), true);
   assert.equal(isCommandAllowed('.pair'), true);
   assert.equal(isCommandAllowed('.github'), true);
@@ -278,6 +279,25 @@ test('second command set keeps imported AI aliases disabled until enabled and pe
   }
 });
 
+test('calculator supports safe scientific expressions, bases, and units', async () => {
+  const calc = require('../commands/calc');
+  assert.equal(calc.evaluateExpression('2 + 3 * (4 - 1)'), 11);
+  assert.equal(calc.evaluateExpression('2^3^2'), 512);
+  assert.equal(calc.evaluateExpression('sqrt(144) + 5^2'), 37);
+  assert.ok(Math.abs(calc.evaluateExpression('sind(30)') - 0.5) < 1e-12);
+  assert.equal(calc.evaluateExpression('comb(10,3)'), 120);
+  assert.equal(calc.evaluateExpression('0xff + 1'), 256);
+  assert.equal(calc.formatNumber(calc.convertUnits(10, 'km', 'mi')).startsWith('6.213711922'), true);
+  assert.equal(calc.formatNumber(calc.convertUnits(100, 'celsius', 'fahrenheit')), '212');
+  assert.throws(() => calc.evaluateExpression('process.exit()'), /Unknown|Unexpected/);
+
+  const sentMessages = [];
+  await calc({
+    sendMessage: async (...args) => sentMessages.push(args)
+  }, 'calc-chat', { key: { id: 'calc-message' } }, '2 + 3 * (4 - 1)');
+  assert.match(sentMessages[0][1].text, /11/);
+});
+
 test('second command set utility aliases stay disabled by default and calculate safely', async () => {
   const { getAlternateCommand, isAlternateCommandEnabled } = require('../lib/alternateCommandSet');
   const utilities = require('../commands/jawadUtilities');
@@ -290,7 +310,7 @@ test('second command set utility aliases stay disabled by default and calculate 
   };
 
   try {
-    assert.equal(getAlternateCommand('.calc').category, 'utility');
+    assert.equal(getAlternateCommand('.calc'), null);
     assert.equal(getAlternateCommand('.ssphone').category, 'media');
     assert.equal(getAlternateCommand('.fullss').category, 'media');
     assert.equal(getAlternateCommand('.wiki').category, 'search');
@@ -548,6 +568,32 @@ test('.chatgpt alias uses the configured OpenAI provider', async () => {
   assert.equal(requests.length, 1);
   assert.deepEqual(requests[0][1].messages, [{ role: 'user', content: 'summarize this' }]);
   assert.equal(sentMessages.at(-1)[1].text, 'Summary.');
+});
+
+test('.chatgpt uses Puter.js with gpt-6-luna', async () => {
+  const sentMessages = [];
+  const requests = [];
+  const message = {
+    key: { id: 'puter-chatgpt-message', remoteJid: 'puter-chatgpt-chat', participant: 'puter-chatgpt-user' },
+    message: { conversation: '.chatgpt What are the benefits of exercise?' }
+  };
+
+  await aiCommand({
+    sendMessage: async (...args) => sentMessages.push(args)
+  }, 'puter-chatgpt-chat', message, {
+    puterAuthToken: 'test-puter-token',
+    postPuter: async (query, options) => {
+      requests.push({ query, options });
+      return { message: { role: 'assistant', content: 'Exercise improves health and fitness.' } };
+    }
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].query, 'What are the benefits of exercise?');
+  assert.equal(requests[0].options.model, 'gpt-6-luna');
+  assert.equal(requests[0].options.normalize, true);
+  assert.equal(sentMessages.at(-1)[1].text, 'Exercise improves health and fitness.');
+  assert.equal(sentMessages.at(-1)[2].quoted, message);
 });
 
 test('.gpt alias uses the configured OpenAI provider', async () => {
