@@ -176,6 +176,7 @@ const { pmblockerCommand, readState: readPmBlockerState } = require('./commands/
 const settingsCommand = require('./commands/settings');
 const { startmsgCommand, setStartMsgCommand } = require('./commands/startmsg');
 const soraCommand = require('./commands/sora');
+const calcCommand = require('./commands/calc');
 
 // Global settings
 global.packname = settings.packname;
@@ -954,6 +955,14 @@ async function handleMessages(sock, messageUpdate, printLog) {
                 break;
             case userMessage === '.ping':
                 await pingCommand(sock, chatId, message);
+                break;
+            case userMessage.startsWith('.calc') || userMessage.startsWith('.calculator') || userMessage.startsWith('.calculate'):
+                {
+                    const commandPrefix = userMessage.startsWith('.calculator')
+                        ? '.calculator'
+                        : (userMessage.startsWith('.calculate') ? '.calculate' : '.calc');
+                    await calcCommand(sock, chatId, message, rawText.slice(commandPrefix.length).trim());
+                }
                 break;
             case userMessage === '.alive':
                 await aliveCommand(sock, chatId, message);
