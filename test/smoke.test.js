@@ -124,6 +124,35 @@ test('lightweight store only writes changed data and performs writes asynchronou
   }
 });
 
+test('incoming message unwrapping preserves the original ephemeral message for media caching', () => {
+  const unwrapIncomingMessageUpdate = require('../lib/unwrapIncomingMessageUpdate');
+  const originalMessage = {
+    key: { remoteJid: 'ephemeral-chat', id: 'ephemeral-view-once' },
+    message: {
+      ephemeralMessage: {
+        message: {
+          viewOnceMessageV2: {
+            message: { imageMessage: { mediaKey: Buffer.alloc(32, 1) } }
+          }
+        }
+      }
+    }
+  };
+  const update = { type: 'notify', messages: [originalMessage] };
+
+  const result = unwrapIncomingMessageUpdate(update);
+
+  assert.equal(result.originalMessage, originalMessage);
+  assert.notEqual(result.update, update);
+  assert.equal(update.messages[0], originalMessage);
+  assert.ok(originalMessage.message.ephemeralMessage);
+  assert.equal(
+    result.update.messages[0].message.viewOnceMessageV2.message.imageMessage.mediaKey.length,
+    32
+  );
+  assert.notEqual(result.update.messages[0], originalMessage);
+});
+
 test('command allowlist recognizes bot commands', () => {
   assert.equal(isCommandAllowed('.menu'), true);
   assert.equal(isCommandAllowed('.mnew'), true);
@@ -134,10 +163,12 @@ test('command allowlist recognizes bot commands', () => {
   assert.equal(isCommandAllowed('.as'), true);
   assert.equal(isCommandAllowed('.imagine'), true);
   assert.equal(isCommandAllowed('.gpt4'), true);
-  assert.equal(isCommandAllowed('.vv'), true);
+  for (const command of ['.vv', '.antivv', '.reveal', '.antiviewonce', '.rvo', '.viewonce']) {
+    assert.equal(isCommandAllowed(command), false, `${command} should be disabled`);
+  }
   assert.equal(isCommandAllowed('.me'), false);
   const downloadCommands = [
-    '.vv', '.url', '.tourl', '.play', '.mp3', '.ytmp3', '.song', '.music', '.video', '.ytmp4',
+    '.url', '.tourl', '.play', '.mp3', '.ytmp3', '.song', '.music', '.video', '.ytmp4',
     '.spotify', '.instagram', '.insta', '.ig', '.igsc', '.igs', '.facebook', '.fb',
     '.tiktok', '.tt', '.tg', '.stickertelegram', '.tgsticker', '.telesticker'
   ];
@@ -195,11 +226,163 @@ test('command manager enables and disables only implemented commands', () => {
     assert.deepEqual(setCommandEnabled('.ping', false, options), { ok: true, changed: true });
     assert.equal(isCommandAllowed('.ping', options), false);
     assert.equal(getDisabledCommands(options).includes('.ping'), true);
+    delete require.cache[require.resolve('../lib/commandAllowlist')];
+    const reloadedAllowlist = require('../lib/commandAllowlist');
+    assert.equal(reloadedAllowlist.isCommandAllowed('.ping', options), false);
     assert.deepEqual(setCommandEnabled('.notimplemented', true, options), { ok: false, reason: 'unknown' });
     assert.deepEqual(setCommandEnabled('.dismenu', false, options), { ok: false, reason: 'protected' });
   } finally {
     fsSync.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('view-once aliases are disabled in the second command set', () => {
+  const { isAlternateCommandEnabled } = require('../lib/alternateCommandSet');
+  for (const command of ['.vv2', '.antivv2', '.reveal2', '.rvo2', '.antiviewonce2', '.viewonce2']) {
+    assert.equal(isAlternateCommandEnabled(command), false, `${command} should be disabled`);
+  }
+});
+
+test('second command set keeps imported AI aliases disabled until enabled and persists state', () => {
+  const {
+    getAlternateCommand,
+    getDisabledAlternateCommands,
+    isAlternateCommandEnabled,
+    setAlternateCommandEnabled
+  } = require('../lib/alternateCommandSet');
+  const directory = fsSync.mkdtempSync(path.join(os.tmpdir(), 'donix-alternate-command-test-'));
+  const options = { filePath: path.join(directory, 'alternateCommandOverrides.json') };
+
+  try {
+    assert.deepEqual(getAlternateCommand('.geminiai'), {
+      alias: '.geminiai',
+      canonical: '.geminiai',
+      category: 'ai-chat'
+    });
+    assert.equal(isAlternateCommandEnabled('.geminiai', options), false);
+    assert.equal(getDisabledAlternateCommands(options).includes('.geminiai'), true);
+    assert.deepEqual(setAlternateCommandEnabled('.geminiai', true, options), {
+      ok: true,
+      changed: true,
+      command: '.geminiai'
+    });
+    delete require.cache[require.resolve('../lib/alternateCommandSet')];
+    const reloaded = require('../lib/alternateCommandSet');
+    assert.equal(reloaded.isAlternateCommandEnabled('.geminiai', options), true);
+    assert.deepEqual(reloaded.setAlternateCommandEnabled('.unknownai', true, options), {
+      ok: false,
+      reason: 'unknown'
+    });
+  } finally {
+    fsSync.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('second command set utility aliases stay disabled by default and calculate safely', async () => {
+  const { getAlternateCommand, isAlternateCommandEnabled } = require('../lib/alternateCommandSet');
+  const utilities = require('../commands/jawadUtilities');
+  const directory = fsSync.mkdtempSync(path.join(os.tmpdir(), 'donix-utility-command-test-'));
+  const options = { filePath: path.join(directory, 'alternateCommandOverrides.json') };
+  const sentMessages = [];
+  const message = {
+    key: { id: 'alternate-calc-message' },
+    message: { conversation: '.calc 2 + 3 * (4 - 1)' }
+  };
+
+  try {
+    assert.equal(getAlternateCommand('.calc').category, 'utility');
+    assert.equal(getAlternateCommand('.ssphone').category, 'media');
+    assert.equal(getAlternateCommand('.fullss').category, 'media');
+    assert.equal(getAlternateCommand('.wiki').category, 'search');
+    assert.equal(getAlternateCommand('.admins2').category, 'group-info');
+    assert.equal(getAlternateCommand('.igdl2').category, 'downloader');
+    assert.equal(getAlternateCommand('.settings2').category, 'owner');
+    assert.equal(getAlternateCommand('.toptt').category, 'media-conversion');
+    assert.equal(isAlternateCommandEnabled('.calc', options), false);
+    assert.equal(isAlternateCommandEnabled('.wiki', options), false);
+    assert.equal(utilities.calculate('2 + 3 * (4 - 1)'), 11);
+    assert.throws(() => utilities.calculate('1 / 0'), /divide by zero/i);
+    assert.throws(() => utilities.calculate('process.exit()'), /Only numbers/);
+
+    await utilities({
+      sendMessage: async (...args) => sentMessages.push(args)
+    }, 'calc-chat', message, '.calc');
+    assert.match(sentMessages[0][1].text, /11/);
+    assert.match(sentMessages[0][1].text, /Donix Bot MD/);
+  } finally {
+    fsSync.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Jawad-compatible search and media conversion helpers use bounded, testable inputs', async () => {
+  const searchCommand = require('../commands/jawadSearch');
+  const conversionCommand = require('../commands/jawadMediaConversions');
+  const sentMessages = [];
+  const searchMessage = {
+    key: { id: 'wiki-search-message' },
+    message: { conversation: '.wiki Ada Lovelace' }
+  };
+
+  await searchCommand({
+    sendMessage: async (...args) => sentMessages.push(args)
+  }, 'search-chat', searchMessage, '.wiki', {
+    get: async (url, options) => {
+      assert.match(url, /wikipedia\.org\/api\/rest_v1\/page\/summary/);
+      assert.equal(options.timeout, 15000);
+      return {
+        data: {
+          title: 'Ada Lovelace',
+          extract: 'English mathematician and writer.',
+          content_urls: { desktop: { page: 'https://en.wikipedia.org/wiki/Ada_Lovelace' } }
+        }
+      };
+    }
+  });
+  assert.match(sentMessages[0][1].text, /English mathematician and writer/);
+  assert.match(sentMessages[0][1].text, /Donix Bot MD/);
+
+  const quotedMedia = {
+    ephemeralMessage: {
+      message: { audioMessage: { mimetype: 'audio/ogg' } }
+    }
+  };
+  assert.deepEqual(conversionCommand.getQuotedAudioVideo({
+    message: {
+      extendedTextMessage: {
+        contextInfo: { quotedMessage: quotedMedia }
+      }
+    }
+  }), {
+    media: { mimetype: 'audio/ogg' },
+    type: 'audio'
+  });
+});
+
+test('second command set ports safe fun and anime handlers with Donix branding', async () => {
+  const jawadFunAnimeCommand = require('../commands/jawadFunAnime');
+  const sentMessages = [];
+  const message = {
+    key: { id: 'alternate-anime-message' },
+    message: { conversation: '.imgneko' }
+  };
+  const requests = [];
+
+  await jawadFunAnimeCommand({
+    sendMessage: async (...args) => sentMessages.push(args)
+  }, 'anime-chat', message, '.imgneko', {
+    get: async (...args) => {
+      requests.push(args);
+      return { data: { url: 'https://cdn.example.test/neko.jpg' } };
+    }
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][0], 'https://api.waifu.pics/sfw/neko');
+  assert.equal(sentMessages[0][1].image.url, 'https://cdn.example.test/neko.jpg');
+  assert.match(sentMessages[0][1].caption, /Donix Bot MD/);
+
+  const { getAlternateCommand } = require('../lib/alternateCommandSet');
+  assert.equal(getAlternateCommand('.ero'), null);
 });
 
 test('.gemini uses Google Gemini and returns generated text', async () => {
@@ -238,6 +421,33 @@ test('.gemini uses Google Gemini and returns generated text', async () => {
   assert.equal(requests[0][2].timeout, 30000);
   assert.equal(sentMessages.at(-1)[1].text, 'Light bends.\nColors separate.');
   assert.equal(sentMessages.at(-1)[2].quoted, message);
+});
+
+test('.ai uses the configured Gemini provider instead of the unavailable legacy endpoint', async () => {
+  const sentMessages = [];
+  const requests = [];
+  const message = {
+    key: { id: 'ai-gemini-message', remoteJid: 'ai-gemini-chat' },
+    message: { conversation: '.ai explain rainbows' }
+  };
+
+  await aiCommand({
+    sendMessage: async (...args) => sentMessages.push(args)
+  }, 'ai-gemini-chat', message, {
+    apiKey: 'test-gemini-key',
+    post: async (...args) => {
+      requests.push(args);
+      return {
+        data: {
+          candidates: [{ content: { parts: [{ text: 'Light bends.' }] } }]
+        }
+      };
+    }
+  });
+
+  assert.equal(requests.length, 1);
+  assert.match(requests[0][0], /generativelanguage\.googleapis\.com/);
+  assert.equal(sentMessages.at(-1)[1].text, 'Light bends.');
 });
 
 test('.gemini reports Google quota errors clearly', async () => {
@@ -315,6 +525,52 @@ test('.gpt4 uses the OpenAI API and returns generated text', async () => {
   assert.equal(requests[0][2].timeout, 30000);
   assert.equal(sentMessages.at(-1)[1].text, 'Light bends.');
   assert.equal(sentMessages.at(-1)[2].quoted, message);
+});
+
+test('.chatgpt alias uses the configured OpenAI provider', async () => {
+  const sentMessages = [];
+  const requests = [];
+  const message = {
+    key: { id: 'chatgpt-alias-message', remoteJid: 'chatgpt-alias-chat' },
+    message: { conversation: '.chatgpt summarize this' }
+  };
+
+  await aiCommand({
+    sendMessage: async (...args) => sentMessages.push(args)
+  }, 'chatgpt-alias-chat', message, {
+    apiKey: 'test-openai-key',
+    post: async (...args) => {
+      requests.push(args);
+      return { data: { choices: [{ message: { content: 'Summary.' } }] } };
+    }
+  });
+
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0][1].messages, [{ role: 'user', content: 'summarize this' }]);
+  assert.equal(sentMessages.at(-1)[1].text, 'Summary.');
+});
+
+test('.gpt alias uses the configured OpenAI provider', async () => {
+  const sentMessages = [];
+  const requests = [];
+  const message = {
+    key: { id: 'gpt-alias-message', remoteJid: 'gpt-alias-chat', participant: 'gpt-alias-user' },
+    message: { conversation: '.gpt answer this' }
+  };
+
+  await aiCommand({
+    sendMessage: async (...args) => sentMessages.push(args)
+  }, 'gpt-alias-chat', message, {
+    apiKey: 'test-openai-key',
+    post: async (...args) => {
+      requests.push(args);
+      return { data: { choices: [{ message: { content: 'Answer.' } }] } };
+    }
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][0], 'https://api.openai.com/v1/chat/completions');
+  assert.equal(sentMessages.at(-1)[1].text, 'Answer.');
 });
 
 test('.gpt4 reports a missing OpenAI key without making a request', async () => {
@@ -409,7 +665,7 @@ test('.imagine generates an image from an ephemeral WhatsApp prompt', async () =
   assert.equal(requests[0][1].responseType, 'arraybuffer');
   assert.equal(sentMessages.length, 2);
   assert.equal(sentMessages[1][1].image.toString(), 'image-bytes');
-  assert.equal(sentMessages[1][1].caption, '🎨 a friendly orange cat');
+  assert.equal(sentMessages[1][1].caption, '🎨 a friendly orange cat\n> *_Generated by Donix Bot MD_*');
   assert.equal(sentMessages[1][2].quoted, message);
 });
 
@@ -1098,6 +1354,9 @@ test('help command sends the animated video menu', async () => {
   assert.equal(sentMessages[0][1].gifPlayback, true);
   assert.match(sentMessages[0][1].caption, /𝐃𝐎𝐍𝐈𝐗/);
   assert.match(sentMessages[0][1].caption, /𝐝𝐢𝐬𝐦𝐞𝐧𝐮/);
+  assert.match(sentMessages[0][1].caption, /𝐝𝐢𝐬𝐦𝐞𝐧𝐮𝟐/);
+  assert.match(sentMessages[0][1].caption, /𝐞𝐧𝐜𝐨𝐦𝐦𝐚𝐧𝐝𝟐/);
+  assert.doesNotMatch(sentMessages[0][1].caption, /𝐝𝐢𝐬𝐜𝐨𝐦𝐦𝐚𝐧𝐝𝟐/);
 });
 
 test('file type helper detects image buffers with the patched ESM package', async () => {
@@ -1171,10 +1430,10 @@ test('.ss screenshot command sends API image and rejects invalid URLs', async ()
   const commandPath = require.resolve('../commands/ss');
   const originalCommandModule = require.cache[commandPath];
   const sentMessages = [];
-  let requestedUrl;
+  const requestedUrls = [];
 
   fetchModule.exports = async url => {
-    requestedUrl = url;
+    requestedUrls.push(url);
     return {
       ok: true,
       buffer: async () => Buffer.from('fake-screenshot')
@@ -1191,12 +1450,15 @@ test('.ss screenshot command sends API image and rejects invalid URLs', async ()
     };
     const message = { key: { id: 'ss-message' } };
     await handleSsCommand(sock, 'ss-chat', message, 'https://example.com');
+    await handleSsCommand(sock, 'ss-chat', message, 'https://example.com', 'mobile');
     await handleSsCommand(sock, 'ss-chat', message, 'example.com');
 
-    assert.match(requestedUrl, /api\.siputzx\.my\.id\/api\/tools\/ssweb/);
+    assert.match(requestedUrls[0], /api\.siputzx\.my\.id\/api\/tools\/ssweb/);
+    assert.match(requestedUrls[1], /device=mobile/);
     assert.ok(Buffer.isBuffer(sentMessages[0][1].image));
     assert.equal(sentMessages[0][1].image.toString(), 'fake-screenshot');
-    assert.match(sentMessages[1][1].text, /valid URL/);
+    assert.ok(Buffer.isBuffer(sentMessages[1][1].image));
+    assert.match(sentMessages[2][1].text, /valid URL/);
   } finally {
     fetchModule.exports = originalFetch;
     if (originalCommandModule) require.cache[commandPath] = originalCommandModule;
@@ -1216,7 +1478,7 @@ test('vv unwraps and sends quoted view-once images across wrapper versions', asy
   baileysModule.exports = {
     ...originalBaileysExports,
     downloadMediaMessage: async () => {
-      throw new Error('Use direct media fallback in this test');
+      throw new Error('No valid media URL or directPath present in message');
     },
     downloadContentFromMessage: async (content, type) => {
       assert.equal(content, media);
@@ -1278,7 +1540,7 @@ test('vv unwraps and sends quoted view-once images across wrapper versions', asy
       assert.equal(sentMessages.length, sentCountBefore + 1);
       assert.equal(sentMessages.at(-1)[0], 'chat-id');
       assert.equal(sentMessages.at(-1)[1].image.toString(), 'image-data');
-      assert.equal(sentMessages.at(-1)[1].caption, 'view-once image');
+      assert.equal(sentMessages.at(-1)[1].caption, '> *_Downloaded by Donix Bot MD_*');
       assert.equal(sentMessages.at(-1)[2].quoted, quotedMessage);
     }
 
@@ -1350,7 +1612,7 @@ test('vv retrieves quoted media from the lightweight store when the quote is inc
 
     assert.equal(sentMessages.length, 1);
     assert.equal(sentMessages[0][1].video.toString(), 'video-data');
-    assert.equal(sentMessages[0][1].caption, 'stored view-once video');
+    assert.equal(sentMessages[0][1].caption, '> *_Downloaded by Donix Bot MD_*');
     assert.equal(sentMessages[0][2].quoted, message);
   } finally {
     baileysModule.exports = originalBaileysModuleExports;
@@ -1364,6 +1626,74 @@ test('vv retrieves quoted media from the lightweight store when the quote is inc
     } else {
       delete store.messages[chatId];
     }
+  }
+});
+
+test('vv uses matching stored media when WhatsApp strips the stored view-once wrapper', async () => {
+  const baileysPath = require.resolve('@whiskeysockets/baileys');
+  const originalBaileysExports = require(baileysPath);
+  const baileysModule = require.cache[baileysPath];
+  const originalBaileysModuleExports = baileysModule.exports;
+  const store = require('../lib/lightweight_store');
+  const chatId = 'stripped-wrapper-chat';
+  const sourceId = 'stripped-wrapper-source';
+  const priorMessages = store.messages[chatId];
+  const commandPath = require.resolve('../commands/viewonce');
+  const originalCommandModule = require.cache[commandPath];
+  const sentMessages = [];
+  store.messages[chatId] = [{
+    key: { remoteJid: chatId, id: sourceId },
+    message: {
+      imageMessage: {
+        mediaKey: Buffer.alloc(32, 4),
+        directPath: '/stored/view-once-image',
+        mimetype: 'image/jpeg'
+      }
+    }
+  }];
+  baileysModule.exports = {
+    ...originalBaileysExports,
+    downloadMediaMessage: async (sourceMessage, type) => {
+      assert.equal(sourceMessage.key.id, sourceId);
+      assert.equal(type, 'buffer');
+      return Buffer.from('stored-view-once-image');
+    }
+  };
+  delete require.cache[commandPath];
+
+  try {
+    const viewonceCommand = require(commandPath);
+    const message = {
+      key: { remoteJid: chatId },
+      message: {
+        extendedTextMessage: {
+          contextInfo: {
+            stanzaId: sourceId,
+            remoteJid: chatId,
+            quotedMessage: {
+              viewOnceMessageV2: {
+                message: {
+                  imageMessage: { viewOnce: true, mimetype: 'image/jpeg' }
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+
+    await viewonceCommand({
+      sendMessage: async (...args) => sentMessages.push(args)
+    }, chatId, message);
+
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0][1].image.toString(), 'stored-view-once-image');
+  } finally {
+    baileysModule.exports = originalBaileysModuleExports;
+    if (originalCommandModule) require.cache[commandPath] = originalCommandModule;
+    else delete require.cache[commandPath];
+    if (priorMessages) store.messages[chatId] = priorMessages;
+    else delete store.messages[chatId];
   }
 });
 
@@ -1453,7 +1783,7 @@ test('vv falls back to complete stored media when the quoted media node is incom
 
     assert.equal(sentMessages.length, 1);
     assert.equal(sentMessages[0][1].image.toString(), 'recovered-image');
-    assert.equal(sentMessages[0][1].caption, 'recovered image');
+    assert.equal(sentMessages[0][1].caption, '> *_Downloaded by Donix Bot MD_*');
   } finally {
     baileysModule.exports = originalBaileysModuleExports;
     if (originalCommandModule) require.cache[commandPath] = originalCommandModule;
@@ -1542,7 +1872,7 @@ test('vv uses cached media with a valid key when quoted media has a null key', a
     assert.equal(updateCalls, 1);
     assert.equal(sentMessages.length, 1);
     assert.equal(sentMessages[0][1].image.toString(), 'recovered-image');
-    assert.equal(sentMessages[0][1].caption, 'cached view-once image');
+    assert.equal(sentMessages[0][1].caption, '> *_Downloaded by Donix Bot MD_*');
   } finally {
     baileysModule.exports = originalBaileysModuleExports;
     if (originalCommandModule) require.cache[commandPath] = originalCommandModule;
@@ -1599,6 +1929,7 @@ test('vv serves a view-once image cached when the bot first receives it', async 
       }
     };
     await viewonceCommand.cacheIncomingViewOnceMessage({}, sourceMessage);
+    await viewonceCommand.cacheIncomingViewOnceMessage({}, sourceMessage);
 
     const commandMessage = {
       message: {
@@ -1621,7 +1952,7 @@ test('vv serves a view-once image cached when the bot first receives it', async 
     assert.equal(downloadCalls, 1);
     assert.equal(sentMessages.length, 1);
     assert.equal(sentMessages[0][1].image.toString(), 'cached-on-arrival');
-    assert.equal(sentMessages[0][1].caption, 'cached caption');
+    assert.equal(sentMessages[0][1].caption, '> *_Downloaded by Donix Bot MD_*');
   } finally {
     baileysModule.exports = originalBaileysModuleExports;
     if (originalCommandModule) require.cache[commandPath] = originalCommandModule;
@@ -1692,12 +2023,83 @@ test('vv refreshes stored media that has no download URL before trying to downlo
 
     assert.equal(sentMessages.length, 1);
     assert.equal(sentMessages[0][1].image.toString(), 'refreshed-image');
-    assert.equal(sentMessages[0][1].caption, 'refreshed media');
+    assert.equal(sentMessages[0][1].caption, '> *_Downloaded by Donix Bot MD_*');
   } finally {
     baileysModule.exports = originalBaileysModuleExports;
     if (originalCommandModule) require.cache[commandPath] = originalCommandModule;
     else delete require.cache[commandPath];
     if (priorMessages) store.messages[chatId] = priorMessages;
+    else delete store.messages[chatId];
+  }
+});
+
+test('vv restores a serialized media key before requesting a fresh download path', async () => {
+  const baileysPath = require.resolve('@whiskeysockets/baileys');
+  const originalBaileysExports = require(baileysPath);
+  const baileysModule = require.cache[baileysPath];
+  const originalBaileysModuleExports = baileysModule.exports;
+  const store = require('../lib/lightweight_store');
+  const chatId = 'serialized-media-chat';
+  const sourceId = 'serialized-media-source';
+  const previousMessages = store.messages[chatId];
+  const commandPath = require.resolve('../commands/viewonce');
+  const originalCommandModule = require.cache[commandPath];
+  const media = {
+    mediaKey: Buffer.alloc(32, 7).toString('base64'),
+    mimetype: 'image/jpeg'
+  };
+  const sentMessages = [];
+  store.messages[chatId] = [{
+    key: { remoteJid: chatId, id: sourceId },
+    message: {
+      viewOnceMessageV2: {
+        message: { imageMessage: media }
+      }
+    }
+  }];
+  baileysModule.exports = {
+    ...originalBaileysExports,
+    downloadMediaMessage: async sourceMessage => {
+      assert.equal(sourceMessage.message.viewOnceMessageV2.message.imageMessage.directPath, '/refreshed/path');
+      return Buffer.from('restored-image');
+    },
+    downloadContentFromMessage: async () => {
+      throw new Error('Expected refreshed source-message download.');
+    }
+  };
+  delete require.cache[commandPath];
+
+  try {
+    const viewonceCommand = require(commandPath);
+    const message = {
+      message: {
+        extendedTextMessage: {
+          contextInfo: {
+            stanzaId: sourceId,
+            remoteJid: chatId,
+            quotedMessage: {}
+          }
+        }
+      }
+    };
+
+    await viewonceCommand({
+      updateMediaMessage: async sourceMessage => {
+        const refreshedMedia = sourceMessage.message.viewOnceMessageV2.message.imageMessage;
+        assert.ok(Buffer.isBuffer(refreshedMedia.mediaKey));
+        refreshedMedia.directPath = '/refreshed/path';
+        return sourceMessage;
+      },
+      sendMessage: async (...args) => sentMessages.push(args)
+    }, chatId, message);
+
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0][1].image.toString(), 'restored-image');
+  } finally {
+    baileysModule.exports = originalBaileysModuleExports;
+    if (originalCommandModule) require.cache[commandPath] = originalCommandModule;
+    else delete require.cache[commandPath];
+    if (previousMessages) store.messages[chatId] = previousMessages;
     else delete store.messages[chatId];
   }
 });

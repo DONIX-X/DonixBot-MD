@@ -1,0 +1,13 @@
+{
+  "overrides": {
+    ".vv": false,
+    ".gemini": true,
+    ".yta": false,
+    ".ai": false,
+    ".antivv": false,
+    ".reveal": false,
+    ".antiviewonce": false,
+    ".rvo": false,
+    ".viewonce": false
+  }
+}

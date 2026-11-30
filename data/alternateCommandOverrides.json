@@ -1,0 +1,7 @@
+{
+  "overrides": {
+    ".vv2": false,
+    ".gpt": true,
+    ".ai": true
+  }
+}

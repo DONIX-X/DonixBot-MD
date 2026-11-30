@@ -1,6 +1,6 @@
 const fetch = require('node-fetch');
 
-async function handleSsCommand(sock, chatId, message, match) {
+async function handleSsCommand(sock, chatId, message, match, device = 'desktop') {
     if (!match) {
         await sock.sendMessage(chatId, {
             text: `*SCREENSHOT TOOL*\n\n*.ss <url>*\n*.ssweb <url>*\n*.screenshot <url>*\n\nTake a screenshot of any website\n\nExample:\n.ss https://google.com\n.ssweb https://google.com\n.screenshot https://google.com`,
@@ -26,7 +26,9 @@ async function handleSsCommand(sock, chatId, message, match) {
         }
 
         // Call the API
-        const apiUrl = `https://api.siputzx.my.id/api/tools/ssweb?url=${encodeURIComponent(url)}&theme=light&device=desktop`;
+        const supportedDevices = new Set(['desktop', 'mobile', 'tablet']);
+        if (!supportedDevices.has(device)) throw new Error('Unsupported screenshot device size.');
+        const apiUrl = `https://api.siputzx.my.id/api/tools/ssweb?url=${encodeURIComponent(url)}&theme=light&device=${device}`;
         const response = await fetch(apiUrl, { headers: { 'accept': '*/*' } });
         
         if (!response.ok) {

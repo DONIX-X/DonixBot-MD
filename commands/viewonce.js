@@ -11,6 +11,15 @@ const viewOnceWrappers = [
     'viewOnceMessageV2',
     'viewOnceMessageV2Extension'
 ];
+const messageWrappers = [
+    ...viewOnceWrappers,
+    'ephemeralMessage',
+    'documentWithCaptionMessage',
+    'editedMessage',
+    'associatedChildMessage',
+    'groupStatusMessage',
+    'groupStatusMessageV2'
+];
 const viewOnceMediaCache = new Map();
 const VIEW_ONCE_CACHE_TTL_MS = 15 * 60 * 1000;
 const VIEW_ONCE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
@@ -34,14 +43,36 @@ function findViewOnceMedia(quotedMessage) {
             }
         }
 
-        if (current.ephemeralMessage?.message) {
-            current = current.ephemeralMessage.message;
+        const wrapper = messageWrappers.find(key => current[key]?.message);
+        if (wrapper) {
+            if (viewOnceWrappers.includes(wrapper)) isViewOnce = true;
+            current = current[wrapper].message;
             continue;
         }
 
-        const wrapper = viewOnceWrappers.find(key => current[key]?.message);
+        return null;
+    }
+
+    return null;
+}
+
+function findImageOrVideo(message) {
+    let current = message;
+    const visited = new Set();
+
+    while (current && typeof current === 'object' && !visited.has(current)) {
+        visited.add(current);
+        for (const mediaType of ['imageMessage', 'videoMessage']) {
+            if (current[mediaType]) {
+                return {
+                    media: current[mediaType],
+                    type: mediaType === 'imageMessage' ? 'image' : 'video'
+                };
+            }
+        }
+
+        const wrapper = messageWrappers.find(key => current[key]?.message);
         if (wrapper) {
-            isViewOnce = true;
             current = current[wrapper].message;
             continue;
         }
@@ -53,18 +84,35 @@ function findViewOnceMedia(quotedMessage) {
 }
 
 function hasMediaKey(media) {
-    return Buffer.isBuffer(media?.mediaKey) || media?.mediaKey instanceof Uint8Array;
+    const key = media?.mediaKey;
+    return (Buffer.isBuffer(key) || key instanceof Uint8Array) && key.length > 0;
+}
+
+function getMediaLocatorState(media) {
+    return {
+        hasMediaKey: hasMediaKey(media),
+        hasDirectPath: typeof media?.directPath === 'string' && media.directPath.length > 0,
+        hasUrl: typeof media?.url === 'string' && media.url.length > 0
+    };
 }
 
 function restoreSerializedMediaKey(media) {
     const mediaKey = media?.mediaKey;
     if (mediaKey?.type === 'Buffer' && Array.isArray(mediaKey.data)) {
         media.mediaKey = Buffer.from(mediaKey.data);
+    } else if (Array.isArray(mediaKey) && mediaKey.every(byte =>
+        Number.isInteger(byte) && byte >= 0 && byte <= 255
+    )) {
+        media.mediaKey = Buffer.from(mediaKey);
+    } else if (typeof mediaKey === 'string' && /^[A-Za-z0-9+/_-]+={0,2}$/.test(mediaKey)) {
+        const decoded = Buffer.from(mediaKey.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+        if (decoded.length === 32) media.mediaKey = decoded;
     }
 }
 
-function getStoredMediaCandidate(storedMessage) {
-    const mediaInfo = findViewOnceMedia(storedMessage?.message);
+function getStoredMediaCandidate(storedMessage, allowUnmarkedMedia = false) {
+    const mediaInfo = findViewOnceMedia(storedMessage?.message)
+        || (allowUnmarkedMedia ? findImageOrVideo(storedMessage?.message) : null);
     if (!mediaInfo) return null;
     restoreSerializedMediaKey(mediaInfo.media);
     return { ...mediaInfo, sourceMessage: storedMessage, source: 'store' };
@@ -98,7 +146,8 @@ function pruneViewOnceCache() {
 async function cacheIncomingViewOnceMessage(sock, message) {
     const id = message?.key?.id;
     let mediaInfo = findViewOnceMedia(message?.message);
-    if (!id || !mediaInfo) return;
+    if (!id || !mediaInfo || getCachedViewOnceMedia(id)) return;
+    restoreSerializedMediaKey(mediaInfo.media);
 
     try {
         let buffer;
@@ -132,7 +181,11 @@ async function cacheIncomingViewOnceMessage(sock, message) {
         });
         pruneViewOnceCache();
     } catch (error) {
-        console.error(`Could not cache received view-once media (${id}):`, error);
+        console.error(`Could not cache received view-once media (${id}):`, {
+            ...getMediaLocatorState(mediaInfo.media),
+            error: error.message,
+            statusCode: error.output?.statusCode || error.status
+        });
     }
 }
 
@@ -142,7 +195,7 @@ function getCachedViewOnceMedia(id) {
     return viewOnceMediaCache.get(id) || null;
 }
 
-function getStoredViewOnceCandidates(contextInfo, chatId, message) {
+function getStoredViewOnceCandidates(contextInfo, chatId, message, allowUnmarkedMedia) {
     if (!contextInfo?.stanzaId) return [];
 
     const chatIds = [
@@ -160,7 +213,7 @@ function getStoredViewOnceCandidates(contextInfo, chatId, message) {
         if (seenMessages.has(jid)) return null;
         seenMessages.add(jid);
         const storedMessage = await store.loadMessage(jid, contextInfo.stanzaId);
-        return getStoredMediaCandidate(storedMessage);
+        return getStoredMediaCandidate(storedMessage, allowUnmarkedMedia);
     })).then(results => {
         for (const candidate of results) {
             if (candidate) storedCandidates.push(candidate);
@@ -171,6 +224,7 @@ function getStoredViewOnceCandidates(contextInfo, chatId, message) {
 
 async function downloadViewOnceMedia(candidates, sock) {
     let lastError = null;
+    for (const candidate of candidates) restoreSerializedMediaKey(candidate.media);
     const orderedCandidates = [...candidates].sort((a, b) => {
         const score = candidate =>
             (hasMediaKey(candidate.media) ? 2 : 0) +
@@ -180,6 +234,7 @@ async function downloadViewOnceMedia(candidates, sock) {
     });
 
     for (const candidate of orderedCandidates) {
+        let updateAttempted = false;
         if (candidate.sourceMessage) {
             try {
                 if (
@@ -188,11 +243,19 @@ async function downloadViewOnceMedia(candidates, sock) {
                     hasMediaKey(candidate.media) &&
                     typeof sock.updateMediaMessage === 'function'
                 ) {
+                    updateAttempted = true;
                     candidate.sourceMessage = await sock.updateMediaMessage(candidate.sourceMessage);
                     const refreshedMedia = findViewOnceMedia(candidate.sourceMessage?.message);
                     if (refreshedMedia) {
                         candidate.media = refreshedMedia.media;
                         candidate.type = refreshedMedia.type;
+                    }
+                    if (!candidate.media.url && !candidate.media.directPath) {
+                        console.warn('WhatsApp media refresh returned no download locator:', {
+                            source: candidate.source,
+                            type: candidate.type,
+                            ...getMediaLocatorState(candidate.media)
+                        });
                     }
                 }
 
@@ -207,7 +270,14 @@ async function downloadViewOnceMedia(candidates, sock) {
                 return { buffer, mediaInfo: candidate };
             } catch (error) {
                 lastError = error;
-                console.error('Could not download the stored view-once message:', error);
+                console.error('Could not download the stored view-once message:', {
+                    source: candidate.source,
+                    type: candidate.type,
+                    updateAttempted,
+                    ...getMediaLocatorState(candidate.media),
+                    error: error.message,
+                    statusCode: error.output?.statusCode || error.status
+                });
             }
         }
 
@@ -216,7 +286,13 @@ async function downloadViewOnceMedia(candidates, sock) {
             return { buffer, mediaInfo: candidate };
         } catch (error) {
             lastError = error;
-            console.error('Could not download a view-once media candidate:', error);
+            console.error('Could not download a view-once media candidate:', {
+                source: candidate.source,
+                type: candidate.type,
+                ...getMediaLocatorState(candidate.media),
+                error: error.message,
+                statusCode: error.output?.statusCode || error.status
+            });
         }
     }
 
@@ -233,7 +309,7 @@ async function viewonceCommand(sock, chatId, message) {
         const payload = {
             [cachedMedia.type]: cachedMedia.buffer,
             mimetype: cachedMedia.mimetype || (cachedMedia.type === 'image' ? 'image/jpeg' : 'video/mp4'),
-            caption: cachedMedia.caption
+            caption: '> *_Downloaded by Donix Bot MD_*'
         };
         await sock.sendMessage(chatId, payload, { quoted: message });
         viewOnceMediaCache.delete(contextInfo.stanzaId);
@@ -243,6 +319,7 @@ async function viewonceCommand(sock, chatId, message) {
     const candidates = [];
     const quotedMedia = findViewOnceMedia(contextInfo?.quotedMessage);
     if (quotedMedia) {
+        restoreSerializedMediaKey(quotedMedia.media);
         candidates.push({
             ...quotedMedia,
             source: 'quote',
@@ -256,7 +333,12 @@ async function viewonceCommand(sock, chatId, message) {
             } : null
         });
     }
-    candidates.push(...await getStoredViewOnceCandidates(contextInfo, chatId, message));
+    candidates.push(...await getStoredViewOnceCandidates(
+        contextInfo,
+        chatId,
+        message,
+        Boolean(quotedMedia)
+    ));
 
     if (!candidates.length) {
         await sock.sendMessage(chatId, { text: '❌ Please reply to a view-once image or video.' }, { quoted: message });
@@ -270,16 +352,21 @@ async function viewonceCommand(sock, chatId, message) {
         const payload = {
             [mediaKey]: buffer,
             mimetype: mediaInfo.media.mimetype || (mediaKey === 'image' ? 'image/jpeg' : 'video/mp4'),
-            caption: mediaInfo.media.caption || ''
+            caption: '> *_Downloaded by Donix Bot MD_*'
         };
         await sock.sendMessage(chatId, payload, { quoted: message });
     } catch (error) {
         console.error('Error retrieving view-once media:', error);
+        const missingMediaPath = /No valid media URL or directPath present in message/i.test(error.message);
         await sock.sendMessage(chatId, {
-            text: '❌ Could not retrieve that view-once media.'
+            text: missingMediaPath
+                ? '❌ WhatsApp did not provide a usable download path for this view-once media. Ask the sender to send it again, then reply to the new message with .vv.'
+                : '❌ Could not retrieve that view-once media.'
         }, { quoted: message });
     }
 }
 
 module.exports = viewonceCommand;
 module.exports.cacheIncomingViewOnceMessage = cacheIncomingViewOnceMessage;
+module.exports.hasMediaKey = hasMediaKey;
+module.exports.restoreSerializedMediaKey = restoreSerializedMediaKey;

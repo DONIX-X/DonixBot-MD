@@ -32,6 +32,12 @@ const {
     isCommandAllowed,
     setCommandEnabled
 } = require('./lib/commandAllowlist');
+const {
+    getAlternateCommand,
+    getDisabledAlternateCommands,
+    isAlternateCommandEnabled,
+    setAlternateCommandEnabled
+} = require('./lib/alternateCommandSet');
 const unwrapEphemeralMessage = require('./lib/unwrapEphemeralMessage');
 const { afkCommand, handleAfkMentions } = require('./commands/afk');
 const {
@@ -105,7 +111,8 @@ const aliveCommand = require('./commands/alive');
 const blurCommand = require('./commands/img-blur');
 const { welcomeCommand, handleJoinEvent } = require('./commands/welcome');
 const { goodbyeCommand, handleLeaveEvent } = require('./commands/goodbye');
-const githubCommand = require('./commands/github');
+const githubCommandModule = require('./commands/github');
+const githubCommand = githubCommandModule;
 const { handleAntiBadwordCommand, handleBadwordDetection } = require('./lib/antibadword');
 const antibadwordCommand = require('./commands/antibadword');
 const { handleChatbotCommand, handleChatbotResponse } = require('./commands/chatbot');
@@ -141,6 +148,7 @@ const playCommand = require('./commands/play');
 const tiktokCommand = require('./commands/tiktok');
 const songCommand = require('./commands/song');
 const aiCommand = require('./commands/ai');
+const imageScanCommand = aiCommand.imageScanCommand;
 const urlCommand = require('./commands/url');
 const { handleTranslateCommand } = require('./commands/translate');
 const { handleSsCommand } = require('./commands/ss');
@@ -149,6 +157,10 @@ const { goodnightCommand } = require('./commands/goodnight');
 const { shayariCommand } = require('./commands/shayari');
 const { rosedayCommand } = require('./commands/roseday');
 const imagineCommand = require('./commands/imagine');
+const jawadFunAnimeCommand = require('./commands/jawadFunAnime');
+const jawadUtilityCommand = require('./commands/jawadUtilities');
+const jawadSearchCommand = require('./commands/jawadSearch');
+const jawadMediaConversionCommand = require('./commands/jawadMediaConversions');
 const videoCommand = require('./commands/video');
 const sudoCommand = require('./commands/sudo');
 const { miscCommand, handleHeart } = require('./commands/misc');
@@ -188,6 +200,9 @@ async function handleMessages(sock, messageUpdate, printLog) {
         const message = messages[0];
         if (!message?.message) return;
         const messageContent = unwrapEphemeralMessage(message.message);
+        const commandMessage = messageContent === message.message
+            ? message
+            : { ...message, message: messageContent };
 
         await cacheIncomingViewOnceMessage(sock, message);
 
@@ -339,6 +354,149 @@ async function handleMessages(sock, messageUpdate, printLog) {
         }
 
         const commandName = userMessage.split(/\s+/, 1)[0];
+        if (['.dismenu2', '.encommand2', '.discommand2'].includes(commandName)) {
+            if (!isOwnerOrSudoCheck) {
+                await sock.sendMessage(chatId, {
+                    text: '❌ Only the bot owner or a sudo user can manage this command set.'
+                }, { quoted: message });
+                return;
+            }
+
+            if (commandName === '.dismenu2') {
+                const disabledCommands = getDisabledAlternateCommands();
+                await sock.sendMessage(chatId, {
+                    text: disabledCommands.length
+                        ? `🚫 *Jawad-compatible commands disabled (${disabledCommands.length})*\n\n${disabledCommands.join('\n')}`
+                        : '✅ All commands in this command set are enabled.'
+                }, { quoted: message });
+                return;
+            }
+
+            const argument = userMessage.slice(commandName.length).trim().split(/\s+/)[0];
+            if (!argument) {
+                await sock.sendMessage(chatId, {
+                    text: `Usage: ${commandName} <command>`
+                }, { quoted: message });
+                return;
+            }
+
+            const result = setAlternateCommandEnabled(argument, commandName === '.encommand2');
+            if (!result.ok) {
+                await sock.sendMessage(chatId, {
+                    text: '❌ That command is not in the second command set.'
+                }, { quoted: message });
+                return;
+            }
+            await sock.sendMessage(chatId, {
+                text: `✅ ${result.command} has been ${commandName === '.encommand2' ? 'enabled' : 'disabled'} in the second command set.`
+            }, { quoted: message });
+            return;
+        }
+
+        const alternateCommand = getAlternateCommand(commandName);
+        if (alternateCommand) {
+            if (!isAlternateCommandEnabled(commandName)) {
+                await sock.sendMessage(chatId, {
+                    text: `❌ ${commandName} is disabled in the second command set. Use .dismenu2 to review it.`
+                }, { quoted: commandMessage });
+                return;
+            }
+
+            if (alternateCommand.category === 'fun' || alternateCommand.category === 'anime') {
+                await jawadFunAnimeCommand(sock, chatId, commandMessage, commandName);
+            } else if (alternateCommand.category === 'utility') {
+                await jawadUtilityCommand(sock, chatId, commandMessage, commandName);
+            } else if (alternateCommand.category === 'media') {
+                if (['.tts2', '.say', '.speak', '.say2', '.speak2'].includes(commandName)) {
+                    const input = userMessage.slice(commandName.length).trim();
+                    const [text, language = 'en'] = input.split(/\s*\|\s*/, 2);
+                    await ttsCommand(sock, chatId, text, commandMessage, language);
+                } else if (['.toimg', '.s2img', '.pic'].includes(commandName)) {
+                    const quotedMessage = commandMessage.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+                    if (quotedMessage?.stickerMessage) {
+                        await simageCommand(sock, quotedMessage, chatId);
+                    } else {
+                        await sock.sendMessage(chatId, {
+                            text: 'Reply to a sticker with this command to convert it to an image.'
+                        }, { quoted: commandMessage });
+                    }
+                } else if (['.vv2', '.antivv2', '.reveal2', '.rvo2', '.antiviewonce2', '.viewonce2'].includes(commandName)) {
+                    if (!isOwnerOrSudoCheck) {
+                        await sock.sendMessage(chatId, {
+                            text: '❌ This view-once recovery command is restricted to the bot owner and sudo users.'
+                        }, { quoted: commandMessage });
+                    } else {
+                        await viewOnceCommand(sock, chatId, commandMessage);
+                    }
+                } else if ([
+                    '.hd', '.hrd', '.hdr', '.tohd',
+                    '.hd2', '.hrd2', '.hdr2', '.tohd2', '.enhance2'
+                ].includes(commandName)) {
+                    await reminiCommand(sock, chatId, commandMessage, userMessage.split(/\s+/).slice(1));
+                } else if (['.fullss', '.ssphone', '.ssmobile', '.sspc', '.sscomp', '.sslaptop', '.sscomputer', '.fulllap', '.sstab', '.sstablet'].includes(commandName)) {
+                    const device = ['.ssphone', '.ssmobile'].includes(commandName)
+                        ? 'mobile'
+                        : (['.sstab', '.sstablet'].includes(commandName) ? 'tablet' : 'desktop');
+                    await handleSsCommand(sock, chatId, commandMessage, userMessage.slice(commandName.length).trim(), device);
+                } else if (['.url2', '.tourl2', '.geturl2'].includes(commandName)) {
+                    await urlCommand(sock, chatId, commandMessage);
+                } else if (commandName === '.igs2' || commandName === '.igsc2') {
+                    await igsCommand(sock, chatId, commandMessage, commandName === '.igsc2');
+                }
+            } else if (alternateCommand.category === 'media-conversion') {
+                await jawadMediaConversionCommand(sock, chatId, commandMessage, commandName);
+            } else if (alternateCommand.category === 'search') {
+                await jawadSearchCommand(sock, chatId, commandMessage, commandName);
+            } else if (alternateCommand.category === 'group-info') {
+                if (!isGroup) {
+                    await sock.sendMessage(chatId, {
+                        text: '❌ This command can only be used in a group.'
+                    }, { quoted: commandMessage });
+                } else if (['.groupinfo2', '.infogp2'].includes(commandName)) {
+                    await groupInfoCommand(sock, chatId, commandMessage);
+                } else {
+                    await staffCommand(sock, chatId, commandMessage);
+                }
+            } else if (alternateCommand.category === 'downloader') {
+                if (['.instagram2', '.igdl2', '.insta2'].includes(commandName)) {
+                    await instagramCommand(sock, chatId, commandMessage);
+                } else if (['.facebook2', '.fb2'].includes(commandName)) {
+                    await facebookCommand(sock, chatId, commandMessage);
+                } else if (['.tiktok2', '.ttdl2'].includes(commandName)) {
+                    await tiktokCommand(sock, chatId, commandMessage);
+                } else if (['.song2', '.play2', '.ytmp3dl'].includes(commandName)) {
+                    await songCommand(sock, chatId, commandMessage);
+                } else if (['.video2', '.ytmp4dl'].includes(commandName)) {
+                    await videoCommand(sock, chatId, commandMessage);
+                } else if (commandName === '.spotify2') {
+                    await spotifyCommand(sock, chatId, commandMessage);
+                }
+            } else if (alternateCommand.category === 'owner') {
+                if (!isOwnerOrSudoCheck) {
+                    await sock.sendMessage(chatId, {
+                        text: '❌ This command is only available to the bot owner or sudo users.'
+                    }, { quoted: commandMessage });
+                } else if (commandName === '.afk2') {
+                    await afkCommand(sock, chatId, commandMessage, rawText.slice(commandName.length).trim());
+                } else if (commandName === '.setname2') {
+                    await setProfileName(sock, chatId, commandMessage, rawText.slice(commandName.length).trim());
+                } else if (commandName === '.setbio2') {
+                    await setProfileBio(sock, chatId, commandMessage, rawText.slice(commandName.length).trim());
+                } else if (commandName === '.mypp2') {
+                    await sendMyProfilePicture(sock, chatId, commandMessage);
+                } else if (commandName === '.settings2') {
+                    await settingsCommand(sock, chatId, commandMessage);
+                }
+            } else if (commandName === '.imgscan' || ['.scanimg', '.imagescan', '.analyzeimg'].includes(commandName)) {
+                await imageScanCommand(sock, chatId, commandMessage);
+            } else if (['.sd', '.stablediffusion', '.imagineai', '.fluxai', '.flux2', '.imagine2'].includes(commandName)) {
+                await imagineCommand(sock, chatId, commandMessage);
+            } else {
+                await aiCommand(sock, chatId, commandMessage);
+            }
+            return;
+        }
+
         if (!isCommandAllowed(commandName)) {
             await sock.sendMessage(chatId, {
                 text: '❌ This command is disabled or unavailable. Use .menu to see enabled commands.'
@@ -858,6 +1016,9 @@ async function handleMessages(sock, messageUpdate, printLog) {
             case userMessage === '.repo':
                 await githubCommand(sock, chatId, message);
                 break;
+            case userMessage.startsWith('.gitclone'):
+                await githubCommandModule.gitcloneCommand(sock, chatId, message);
+                break;
             case userMessage.startsWith('.antibadword'):
                 if (!isGroup) {
                     await sock.sendMessage(chatId, { text: 'This command can only be used in groups.', ...channelInfo }, { quoted: message });
@@ -946,8 +1107,15 @@ async function handleMessages(sock, messageUpdate, printLog) {
                 await stickerTelegramCommand(sock, chatId, message);
                 break;
 
-            case userMessage === '.vv':
-                await viewOnceCommand(sock, chatId, message);
+            case /^\.((anti)?vv|reveal|antiviewonce|rvo|viewonce)(?:\s|$)/i.test(userMessage):
+                if (!message.key.fromMe && !senderIsOwnerOrSudo) {
+                    await sock.sendMessage(chatId, {
+                        text: '❌ This view-once recovery command is restricted to the bot owner and sudo users.',
+                        ...channelInfo
+                    }, { quoted: message });
+                } else {
+                    await viewOnceCommand(sock, chatId, message);
+                }
                 break;
             case userMessage === '.clearsession' || userMessage === '.clearsesi':
                 await clearSessionCommand(sock, chatId, message);
@@ -1042,7 +1210,7 @@ async function handleMessages(sock, messageUpdate, printLog) {
             case userMessage.startsWith('.setgpp'):
                 await setGroupPhoto(sock, chatId, senderId, message);
                 break;
-            case userMessage.startsWith('.instagram') || userMessage.startsWith('.insta') || (userMessage === '.ig' || userMessage.startsWith('.ig ')):
+            case userMessage.startsWith('.igdl') || userMessage.startsWith('.instagram') || userMessage.startsWith('.insta') || (userMessage === '.ig' || userMessage.startsWith('.ig ')):
                 await instagramCommand(sock, chatId, message);
                 break;
             case userMessage.startsWith('.igsc'):
@@ -1060,16 +1228,16 @@ async function handleMessages(sock, messageUpdate, printLog) {
             case userMessage.startsWith('.spotify'):
                 await spotifyCommand(sock, chatId, message);
                 break;
-            case userMessage.startsWith('.play') || userMessage.startsWith('.mp3') || userMessage.startsWith('.ytmp3') || userMessage.startsWith('.song'):
+            case userMessage.startsWith('.play') || userMessage.startsWith('.mp3') || userMessage.startsWith('.ytmp3') || userMessage.startsWith('.yta') || userMessage.startsWith('.song'):
                 await songCommand(sock, chatId, message);
                 break;
-            case userMessage.startsWith('.video') || userMessage.startsWith('.ytmp4'):
+            case userMessage.startsWith('.video') || userMessage.startsWith('.ytmp4') || userMessage.startsWith('.ytv'):
                 await videoCommand(sock, chatId, message);
                 break;
-            case userMessage.startsWith('.tiktok') || userMessage.startsWith('.tt'):
+            case userMessage.startsWith('.tiktok') || userMessage.startsWith('.ttdl') || userMessage.startsWith('.tt') || userMessage.startsWith('.tiktokdl'):
                 await tiktokCommand(sock, chatId, message);
                 break;
-            case userMessage.startsWith('.gpt') || userMessage.startsWith('.gemini'):
+            case /^\.(ai|aichat|chatai|gemini|geminiai|geminiaichat|geminichat|gpt|gpt4|chatgpt|chatgpt4|gptai|chatgptai|gpt4-o|lumin|luminai|wwdgpt|letme|letmegpt|simsimi|aimaimiai|blackbox|blackboxai|blackboxaichat|blackboxchat|claude|claudeai)(?:\s|$)/i.test(userMessage):
                 await aiCommand(sock, chatId, message);
                 break;
             case userMessage.startsWith('.translate') || userMessage.startsWith('.trt'):

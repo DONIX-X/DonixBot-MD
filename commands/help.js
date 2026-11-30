@@ -43,8 +43,29 @@ function createMenuSection(title, commands) {
     ].join('\n');
 }
 
+function addAlternateControlsToOwnerGroup(groups) {
+    const controls = [
+        '.dismenu2 (view second-set disabled commands)',
+        '.encommand2 <command> (enable a second-set command)'
+    ];
+    let inserted = false;
+
+    return groups.map(group => {
+        if (group.title !== '👑 OWNER') return group;
+        const commands = [...group.commands];
+        const dismenuIndex = commands.findIndex(command => command.split(/\s+/)[0] === '.dismenu');
+        commands.splice(dismenuIndex < 0 ? commands.length : dismenuIndex + 1, 0, ...controls);
+        inserted = true;
+        return { ...group, commands };
+    }).concat(inserted ? [] : [{
+        title: '👑 OWNER',
+        commands: controls
+    }]);
+}
+
 async function helpCommand(sock, chatId, message) {
-    const menuSections = getVisibleCommandGroups()
+    const commandGroups = addAlternateControlsToOwnerGroup(getVisibleCommandGroups());
+    const menuSections = commandGroups
         .map(({ title, commands }) => createMenuSection(title, commands))
         .join('\n\n');
 
@@ -59,7 +80,7 @@ async function helpCommand(sock, chatId, message) {
         '',
         menuSections,
         '',
-        toMathematicalBold('Use .dismenu to view disabled commands; owners can manage them with .encommand and .discommand.'),
+        toMathematicalBold('Use .dismenu or .dismenu2 to view disabled commands. Owners can enable second-set commands with .encommand2 <command>.'),
         '',
         '╭━━━━━━━━━━━━━━━━━━━━╮',
         `┃ 🤖 ${toMathematicalBold('DONIX BOT MD')} ${toMathematicalBold(`v${settings.version || '1.0.7'}`)}`,

@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
 const unwrapEphemeralMessage = require('../lib/unwrapEphemeralMessage');
 
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
@@ -9,6 +10,23 @@ const GPT4_MAX_QUERY_LENGTH = 4000;
 const GPT4_COOLDOWN_MS = 15000;
 const GPT4_MAX_TRACKED_SENDERS = 10000;
 const gpt4LastRequests = new Map();
+const GEMINI_COMMANDS = [
+    '.ai', '.aichat', '.chatai',
+    '.gemini', '.geminiai', '.geminiaichat', '.geminichat',
+    '.lumin', '.luminai', '.letme', '.letmegpt',
+    '.simsimi', '.aimaimiai',
+    '.blackbox', '.blackboxai', '.blackboxaichat', '.blackboxchat'
+];
+const OPENAI_COMMANDS = [
+    '.gpt', '.gpt4', '.chatgpt', '.chatgpt4', '.gptai', '.chatgptai',
+    '.gpt4-o', '.wwdgpt'
+];
+const CLAUDE_COMMANDS = ['.claude', '.claudeai'];
+const SUPPORTED_COMMANDS = new Set([
+    ...GEMINI_COMMANDS,
+    ...OPENAI_COMMANDS,
+    ...CLAUDE_COMMANDS
+]);
 
 function getMessageText(message) {
     const content = unwrapEphemeralMessage(message.message || {});
@@ -184,8 +202,8 @@ async function aiCommand(sock, chatId, message, options = {}) {
 
     const command = commandMatch[1].toLowerCase();
     const query = (commandMatch[2] || '').trim();
-    if (!['.gpt', '.gpt4', '.gemini'].includes(command)) {
-        await sock.sendMessage(chatId, { text: 'Use .gpt, .gpt4, or .gemini for AI questions.' }, { quoted: message });
+    if (!SUPPORTED_COMMANDS.has(command)) {
+        await sock.sendMessage(chatId, { text: 'Use a supported AI command for questions.' }, { quoted: message });
         return;
     }
     if (!query) {
@@ -211,29 +229,56 @@ async function aiCommand(sock, chatId, message, options = {}) {
         }
 
         let answer;
-        if (command === '.gemini') {
+        if (GEMINI_COMMANDS.includes(command)) {
             answer = await requestGemini(query, options);
-        } else if (command === '.gpt4') {
+        } else if (OPENAI_COMMANDS.includes(command)) {
             if (options.apiKey || process.env.OPENAI_API_KEY) {
                 const sender = message.key?.participant || message.key?.remoteJid || chatId;
                 const cooldownSeconds = getGpt4CooldownSeconds(sender, options.now?.() ?? Date.now());
                 if (cooldownSeconds) {
                     await sock.sendMessage(chatId, {
-                        text: `Please wait ${cooldownSeconds} seconds before using .gpt4 again.`
+                        text: `Please wait ${cooldownSeconds} seconds before using ${command} again.`
                     }, { quoted: message });
                     return;
                 }
             }
-            answer = await requestGpt4(query, options);
-        } else {
-            const response = await axios.get(
-                `https://zellapi.autos/ai/chatbot?text=${encodeURIComponent(query)}`,
-                { timeout: 30000 }
-            );
-            if (!response.data?.status || !response.data?.result) {
-                throw new Error('Invalid response from GPT API.');
+            if (query.length > GPT4_MAX_QUERY_LENGTH) {
+                await sock.sendMessage(chatId, {
+                    text: `Please keep questions under ${GPT4_MAX_QUERY_LENGTH} characters.`
+                }, { quoted: message });
+                return;
             }
-            answer = response.data.result;
+            answer = await requestGpt4(query, options);
+        } else if (CLAUDE_COMMANDS.includes(command)) {
+            const apiKey = options.anthropicApiKey || process.env.ANTHROPIC_API_KEY;
+            if (!apiKey) {
+                const error = new Error('Anthropic API key is missing.');
+                error.code = 'MISSING_ANTHROPIC_API_KEY';
+                throw error;
+            }
+            const model = options.anthropicModel || process.env.ANTHROPIC_MODEL || 'claude-3-5-haiku-latest';
+            const response = await axios.post(
+                'https://api.anthropic.com/v1/messages',
+                {
+                    model,
+                    max_tokens: 1024,
+                    messages: [{ role: 'user', content: query }]
+                },
+                {
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-api-key': apiKey,
+                        'anthropic-version': '2023-06-01'
+                    },
+                    timeout: 30000
+                }
+            );
+            answer = (response.data?.content || [])
+                .filter(part => part.type === 'text')
+                .map(part => part.text)
+                .join('\n')
+                .trim();
+            if (!answer) throw new Error('Claude returned no text content.');
         }
 
         await sock.sendMessage(chatId, { text: answer }, { quoted: message });
@@ -243,15 +288,96 @@ async function aiCommand(sock, chatId, message, options = {}) {
             code: error.code,
             message: error.message
         });
-        const text = command === '.gemini'
+        const text = GEMINI_COMMANDS.includes(command)
             ? getAIErrorMessage(error)
-            : command === '.gpt4'
+            : OPENAI_COMMANDS.includes(command)
                 ? getGpt4ErrorMessage(error)
-                : '❌ Failed to get response. Please try again later.';
+                : CLAUDE_COMMANDS.includes(command)
+                    ? (error.code === 'MISSING_ANTHROPIC_API_KEY'
+                        ? '❌ Claude is not configured. Set ANTHROPIC_API_KEY in the bot host environment and restart.'
+                        : '❌ Claude could not return a response. Please try again later.')
+                    : '❌ Failed to get response. Please try again later.';
         await sock.sendMessage(chatId, { text }, { quoted: message });
+    }
+}
+
+async function imageScanCommand(sock, chatId, message, options = {}) {
+    const apiKey = options.apiKey || process.env.OPENAI_API_KEY;
+    if (!apiKey) {
+        await sock.sendMessage(chatId, {
+            text: '❌ Image analysis is not configured. Set OPENAI_API_KEY in the bot host environment and restart.'
+        }, { quoted: message });
+        return;
+    }
+
+    const content = unwrapEphemeralMessage(message.message || {});
+    const contextInfo = content.extendedTextMessage?.contextInfo
+        || content.imageMessage?.contextInfo
+        || content.videoMessage?.contextInfo;
+    const quotedMessage = contextInfo?.quotedMessage
+        ? unwrapEphemeralMessage(contextInfo.quotedMessage)
+        : null;
+    const imageMessage = content.imageMessage || quotedMessage?.imageMessage;
+    if (!imageMessage) {
+        await sock.sendMessage(chatId, {
+            text: 'Please attach an image or reply to an image with .imgscan [question].'
+        }, { quoted: message });
+        return;
+    }
+
+    const question = getMessageText(message).replace(/^\.imgscan(?:\s+)?/i, '').trim()
+        || 'Describe the image.';
+    try {
+        const stream = await downloadContentFromMessage(imageMessage, 'image');
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+        const image = Buffer.concat(chunks);
+        if (!image.length) throw new Error('Downloaded image is empty.');
+
+        const response = await axios.post(
+            GPT4_API_URL,
+            {
+                model: process.env.OPENAI_VISION_MODEL || 'gpt-4o-mini',
+                messages: [{
+                    role: 'user',
+                    content: [
+                        { type: 'text', text: question },
+                        {
+                            type: 'image_url',
+                            image_url: {
+                                url: `data:${imageMessage.mimetype || 'image/jpeg'};base64,${image.toString('base64')}`
+                            }
+                        }
+                    ]
+                }],
+                max_tokens: 700
+            },
+            {
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${apiKey}`
+                },
+                timeout: 60000
+            }
+        );
+        const answer = response.data?.choices?.[0]?.message?.content;
+        if (typeof answer !== 'string' || !answer.trim()) {
+            throw new Error('OpenAI returned no image analysis.');
+        }
+        await sock.sendMessage(chatId, { text: answer.trim() }, { quoted: message });
+    } catch (error) {
+        console.error('.imgscan API error:', {
+            status: error.response?.status,
+            code: error.code,
+            message: error.message
+        });
+        await sock.sendMessage(chatId, {
+            text: '❌ Could not analyze the image. Please try again later.'
+        }, { quoted: message });
     }
 }
 
 module.exports = aiCommand;
 module.exports.requestGemini = requestGemini;
 module.exports.requestGpt4 = requestGpt4;
+module.exports.imageScanCommand = imageScanCommand;

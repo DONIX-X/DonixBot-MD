@@ -42,4 +42,45 @@ async function githubCommand(sock, chatId, message) {
   }
 }
 
+async function gitcloneCommand(sock, chatId, message) {
+  try {
+    const text =
+      message.message?.conversation ||
+      message.message?.extendedTextMessage?.text ||
+      '';
+    const urlMatch = text.match(/https?:\/\/(?:www\.)?github\.com\/[^/\s]+\/[^/\s]+(?:\.git)?/i);
+    if (!urlMatch) {
+      await sock.sendMessage(chatId, {
+        text: 'Please provide a GitHub repository URL, e.g.\n.gitclone https://github.com/DONIX-X/DonixBot-MD'
+      }, { quoted: message });
+      return;
+    }
+
+    const repoUrl = urlMatch[0].replace(/\.git$/i, '');
+    const zipUrl = `${repoUrl}/zipball`;
+    const match = repoUrl.match(/github\.com\/([^/]+)\/([^/]+)/i);
+    const repoName = match ? match[2].replace(/\.git$/i, '') : 'repository';
+    const response = await fetch(zipUrl, { method: 'HEAD' });
+    if (!response.ok) {
+      await sock.sendMessage(chatId, {
+        text: 'Failed to fetch repository details. Make sure the URL is correct and the repository is public.'
+      }, { quoted: message });
+      return;
+    }
+
+    await sock.sendMessage(chatId, {
+      document: { url: zipUrl },
+      mimetype: 'application/zip',
+      fileName: `${repoName}.zip`,
+      caption: '> *_Downloaded by Donix Bot MD_*'
+    }, { quoted: message });
+  } catch (error) {
+    console.error('Git clone command error:', error);
+    await sock.sendMessage(chatId, {
+      text: `An error occurred: ${error.message}`
+    }, { quoted: message });
+  }
+}
+
 module.exports = githubCommand;
+module.exports.gitcloneCommand = gitcloneCommand;

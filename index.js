@@ -17,6 +17,8 @@ const chalk = require('chalk')
 const path = require('path')
 const axios = require('axios')
 const { handleMessages, handleGroupParticipantUpdate, handleStatus } = require('./main');
+const unwrapIncomingMessageUpdate = require('./lib/unwrapIncomingMessageUpdate');
+const cacheIncomingViewOnceMessage = require('./commands/viewonce').cacheIncomingViewOnceMessage;
 const PhoneNumber = require('awesome-phonenumber')
 const { imageToWebp, videoToWebp, writeExifImg, writeExifVid } = require('./lib/exif')
 const { smsg, isUrl, generateMessageTag, getBuffer, getSizeMedia, fetch, await, sleep, reSize } = require('./lib/myfunc')
@@ -146,11 +148,11 @@ async function startXeonBotInc() {
     // Message handling
     XeonBotInc.ev.on('messages.upsert', async chatUpdate => {
         try {
-            const mek = chatUpdate.messages[0]
+            const { update: normalizedUpdate, originalMessage } = unwrapIncomingMessageUpdate(chatUpdate);
+            const mek = normalizedUpdate.messages[0]
             if (!mek.message) return
-            mek.message = (Object.keys(mek.message)[0] === 'ephemeralMessage') ? mek.message.ephemeralMessage.message : mek.message
             if (mek.key && mek.key.remoteJid === 'status@broadcast') {
-                await handleStatus(XeonBotInc, chatUpdate);
+                await handleStatus(XeonBotInc, normalizedUpdate);
                 return;
             }
             // In private mode, only block non-group messages (allow groups for moderation)
@@ -162,13 +164,15 @@ async function startXeonBotInc() {
             }
             if (mek.key.id.startsWith('BAE5') && mek.key.id.length === 16) return
 
+            await cacheIncomingViewOnceMessage(XeonBotInc, originalMessage)
+
             // Clear message retry cache to prevent memory bloat
             if (XeonBotInc?.msgRetryCounterCache) {
                 XeonBotInc.msgRetryCounterCache.flushAll()
             }
 
             try {
-                await handleMessages(XeonBotInc, chatUpdate, true)
+                await handleMessages(XeonBotInc, normalizedUpdate, true)
             } catch (err) {
                 console.error("Error in handleMessages:", err)
                 // Only try to send error message if we have a valid chatId
