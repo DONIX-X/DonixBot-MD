@@ -53,10 +53,14 @@ function encodeBytesField(fieldNumber, value) {
 if (!proto.Message.StickerMessage[audioStickerPatchKey]) {
     const originalStickerEncode = proto.Message.StickerMessage.encode;
     const originalStickerFromObject = proto.Message.StickerMessage.fromObject;
+    const stickerEncoderSupportsAudio = originalStickerEncode
+        .call(proto.Message.StickerMessage, { audioMessage: {} })
+        .finish()
+        .length > 0;
 
     proto.Message.StickerMessage.encode = function (sticker, writer) {
         const outputWriter = originalStickerEncode.call(this, sticker, writer);
-        if (sticker?.audioMessage) {
+        if (sticker?.audioMessage && !stickerEncoderSupportsAudio) {
             proto.Message.AudioMessage.encode(
                 sticker.audioMessage,
                 outputWriter.uint32((26 << 3) | 2).fork()
